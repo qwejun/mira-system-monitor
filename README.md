@@ -35,7 +35,9 @@ Android 端通过 UDP 广播自动发现电脑，不需要手动填写地址。�
 
 签名变更后覆盖安装会失败，需要先 `adb uninstall com.example.mirasystemmonitor`，因此同一个 `keystore.properties` 要长期保留。
 
-电脑端 EXE 用 `desktop-agent/build-exe.ps1` 重新打包；清单里的权限级别是 `asInvoker`，普通权限即可监听局域网端口。
+电脑端 EXE 用 `desktop-agent/build-exe.ps1` 重新打包；清单里的权限级别是 `asInvoker`，普通权限即可监听局域网端口。脚本需要项目本地的 SDK（`.tools/dotnet`），没有就先用 `dotnet-install.ps1 -Channel 8.0 -InstallDir .tools/dotnet` 装一份。
+
+端口可用环境变量覆盖，方便同一台机器跑第二个实例做对比：`MIRA_HTTP_PORT`、`MIRA_UDP_PORT`。运行日志写在 `%LOCALAPPDATA%\MiraSystemMonitor\agent.log`（超过 512 KB 轮转为 `.log.1`），端口占用、传感器初始化失败这类问题都在里面，窗口标题下方也会直接显示。
 
 ## 当前数据
 

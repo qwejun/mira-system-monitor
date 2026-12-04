@@ -11,23 +11,40 @@ using LibreHardwareMonitor.Hardware;
 
 internal static class Program
 {
-    private const int HttpPort = 8789;
-    private const int DiscoveryPort = 38901;
+    private static readonly int HttpPort = ReadPort("MIRA_HTTP_PORT", 8789);
+    private static readonly int DiscoveryPort = ReadPort("MIRA_UDP_PORT", 38901);
     private const string DiscoveryMagic = "MIRA_MONITOR_DISCOVER_V1";
     private const string StartupTaskName = "Mira System Monitor";
-    private static readonly string SettingsFile = Path.Combine(
+    private const int SensorRefreshMs = 3000;
+    private static readonly string DataDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MiraSystemMonitor", "settings.json");
+        "MiraSystemMonitor");
+    private static readonly string SettingsFile = Path.Combine(DataDirectory, "settings.json");
+    private static readonly string LogFile = Path.Combine(DataDirectory, "agent.log");
+    private static readonly object LogGate = new();
     private static readonly CpuSampler Cpu = new();
     private static readonly HardwareReader Hardware = new();
     private static readonly NetworkSampler Network = new();
     private static readonly CancellationTokenSource Shutdown = new();
     private static readonly object StatusGate = new();
+    private static readonly object SensorGate = new();
     private static StatusPayload? latestStatus;
+    private static SensorValues latestSensors = new(null, null, null);
+    private static long sensorsUpdatedAt;
+    private static string httpBindError = "";
+    private static string discoveryBindError = "";
+
+    private static int ReadPort(string name, int fallback)
+    {
+        // Ports can be overridden so two builds can run side by side (or for testing).
+        var raw = Environment.GetEnvironmentVariable(name);
+        return int.TryParse(raw, out var value) && value is > 0 and < 65536 ? value : fallback;
+    }
 
     public static void Main(string[] args)
     {
         var launchInBackground = args.Any(x => string.Equals(x, "--startup", StringComparison.OrdinalIgnoreCase));
+        Log($"Start. http={HttpPort} udp={DiscoveryPort} background={launchInBackground} admin={IsElevated()}");
         Hardware.Open();
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
@@ -37,6 +54,7 @@ internal static class Program
 
         _ = Task.Run(DiscoveryLoop, Shutdown.Token);
         _ = Task.Run(StatusLoop, Shutdown.Token);
+        _ = Task.Run(SensorLoop, Shutdown.Token);
         _ = Task.Run(HttpLoop, Shutdown.Token);
 
         try
@@ -58,6 +76,8 @@ internal static class Program
 
     private static async Task StatusLoop()
     {
+        // CPU, memory and NIC counters come straight from the OS and cost microseconds.
+        // Hardware sensors are polled separately because a full update walks every device.
         while (!Shutdown.IsCancellationRequested)
         {
             try
@@ -68,6 +88,47 @@ internal static class Program
             catch { }
             try { await Task.Delay(1000, Shutdown.Token); }
             catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private static async Task SensorLoop()
+    {
+        while (!Shutdown.IsCancellationRequested)
+        {
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                var values = Hardware.Read();
+                lock (SensorGate)
+                {
+                    latestSensors = values;
+                    sensorsUpdatedAt = Stopwatch.GetTimestamp();
+                }
+            }
+            catch { }
+            var spentMs = (Stopwatch.GetTimestamp() - started) * 1000 / Stopwatch.Frequency;
+            var wait = Math.Max(500, SensorRefreshMs - (int)spentMs);
+            try { await Task.Delay(wait, Shutdown.Token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private static SensorValues CurrentSensors()
+    {
+        lock (SensorGate)
+            if (sensorsUpdatedAt != 0) return latestSensors;
+
+        // First caller before the sensor loop produced anything: prime once, outside the lock
+        // so the hardware gate and the sensor gate are never held in opposite orders.
+        var primed = Hardware.Read();
+        lock (SensorGate)
+        {
+            if (sensorsUpdatedAt == 0)
+            {
+                latestSensors = primed;
+                sensorsUpdatedAt = Stopwatch.GetTimestamp();
+            }
+            return latestSensors;
         }
     }
 
@@ -82,25 +143,48 @@ internal static class Program
         try
         {
             listener.Start();
+            httpBindError = "";
             while (!Shutdown.IsCancellationRequested)
             {
                 var client = await listener.AcceptTcpClientAsync(Shutdown.Token);
-                _ = Task.Run(() => Handle(client), Shutdown.Token);
+                // No token here on purpose: a cancelled token makes Task.Run skip the delegate,
+                // and the accepted socket would never be disposed.
+                _ = Task.Run(() => Handle(client));
             }
         }
         catch (OperationCanceledException) { }
-        catch (SocketException) { }
+        catch (SocketException ex)
+        {
+            httpBindError = ex.SocketErrorCode == SocketError.AddressAlreadyInUse
+                ? $"端口 {HttpPort} 已被占用"
+                : $"监听失败：{ex.SocketErrorCode}";
+            Log($"HTTP bind failed on {HttpPort}: {ex.SocketErrorCode} {ex.Message}");
+        }
         finally { listener.Stop(); }
     }
 
     private static async Task DiscoveryLoop()
     {
-        using var udp = new UdpClient(DiscoveryPort) { EnableBroadcast = true };
-        while (true)
+        UdpClient udp;
+        try
+        {
+            udp = new UdpClient(DiscoveryPort) { EnableBroadcast = true };
+        }
+        catch (SocketException ex)
+        {
+            discoveryBindError = ex.SocketErrorCode == SocketError.AddressAlreadyInUse
+                ? $"UDP {DiscoveryPort} 已被占用"
+                : $"UDP 监听失败：{ex.SocketErrorCode}";
+            Log($"UDP bind failed on {DiscoveryPort}: {ex.SocketErrorCode} {ex.Message}");
+            return;
+        }
+
+        using var socket = udp;
+        while (!Shutdown.IsCancellationRequested)
         {
             try
             {
-                var received = await udp.ReceiveAsync();
+                var received = await socket.ReceiveAsync(Shutdown.Token);
                 if (Encoding.UTF8.GetString(received.Buffer).Trim() != DiscoveryMagic) continue;
                 var advertisedIp = Network.GetSelectedLocalIp();
                 var response = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
@@ -109,10 +193,15 @@ internal static class Program
                     port = HttpPort,
                     ip = advertisedIp
                 }));
-                await udp.SendAsync(response, received.RemoteEndPoint);
+                await socket.SendAsync(response, received.RemoteEndPoint);
             }
-            catch (SocketException) { await Task.Delay(100); }
+            catch (OperationCanceledException) { return; }
             catch (ObjectDisposedException) { return; }
+            catch (SocketException)
+            {
+                try { await Task.Delay(100, Shutdown.Token); }
+                catch (OperationCanceledException) { return; }
+            }
         }
     }
 
@@ -121,10 +210,14 @@ internal static class Program
         using (client)
         using (var stream = client.GetStream())
         using (var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true))
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(Shutdown.Token))
         {
+            // A client that connects and then never sends a request line would otherwise pin
+            // this task forever; enough of those exhaust the thread pool.
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
             try
             {
-                var requestLine = await reader.ReadLineAsync() ?? string.Empty;
+                var requestLine = await reader.ReadLineAsync(timeout.Token) ?? string.Empty;
                 var parts = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 var path = parts.Length > 1 ? parts[1].Split('?', 2)[0] : "/";
                 var body = path is "/" or "/api/v1/status"
@@ -138,11 +231,38 @@ internal static class Program
                     "Cache-Control: no-store\r\n" +
                     "Connection: close\r\n" +
                     $"Content-Length: {bytes.Length}\r\n\r\n");
-                await stream.WriteAsync(headers);
-                await stream.WriteAsync(bytes);
+                await stream.WriteAsync(headers, timeout.Token);
+                await stream.WriteAsync(bytes, timeout.Token);
             }
             catch { }
         }
+    }
+
+    private static void Log(string message)
+    {
+        // WinExe has no console, so anything Console.WriteLine used to swallow goes to a file.
+        try
+        {
+            lock (LogGate)
+            {
+                Directory.CreateDirectory(DataDirectory);
+                var file = new FileInfo(LogFile);
+                if (file.Exists && file.Length > 512 * 1024) File.Move(LogFile, LogFile + ".1", true);
+                File.AppendAllText(LogFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsElevated()
+    {
+        try
+        {
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            return new System.Security.Principal.WindowsPrincipal(identity)
+                .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+        }
+        catch { return false; }
     }
 
     private static StatusPayload ReadStatus()
@@ -151,7 +271,7 @@ internal static class Program
 
         var memory = ReadMemory();
         var network = Network.Read();
-        var sensors = Hardware.Read();
+        var sensors = CurrentSensors();
         return new StatusPayload(
             true,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -211,12 +331,16 @@ internal static class Program
 
     private sealed class NetworkSampler
     {
+        private const int InterfaceCacheMs = 3000;
         private readonly object gate = new();
         private NetworkMode mode = LoadMode();
         private long lastRx;
         private long lastTx;
         private long lastAt = Stopwatch.GetTimestamp();
         private string lastInterface = "";
+        private NetworkInterface? cachedInterface;
+        private NetworkMode cachedMode;
+        private long cachedAt;
 
         public string ModeName
         {
@@ -232,6 +356,7 @@ internal static class Program
                 lastRx = 0;
                 lastTx = 0;
                 lastInterface = "";
+                cachedInterface = null;
                 SaveMode(value);
             }
         }
@@ -277,7 +402,16 @@ internal static class Program
         {
             NetworkMode selectedMode;
             lock (gate) selectedMode = mode;
-            return NetworkInterface.GetAllNetworkInterfaces()
+
+            // Enumerating adapters and their IP properties costs a few ms and changes at most
+            // every few seconds, so a short cache keeps the 1 Hz sampler out of the OS.
+            var now = Stopwatch.GetTimestamp();
+            if (cachedInterface is not null &&
+                cachedMode == selectedMode &&
+                (now - cachedAt) * 1000 / Stopwatch.Frequency < InterfaceCacheMs)
+                return cachedInterface;
+
+            var found = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(IsUsable)
                 .Where(item => selectedMode switch
                 {
@@ -287,6 +421,10 @@ internal static class Program
                 })
                 .OrderByDescending(Score)
                 .FirstOrDefault();
+            cachedInterface = found;
+            cachedMode = selectedMode;
+            cachedAt = now;
+            return found;
         }
 
         private static string? GetIpv4(NetworkInterface? item) => item?.GetIPProperties().UnicastAddresses
@@ -382,36 +520,61 @@ internal static class Program
             IsMotherboardEnabled = true,
             IsControllerEnabled = true
         };
+        private bool opened;
+        private string status = "未初始化";
+
+        /// <summary>Human readable sensor state, shown in the window so failures are not silent.</summary>
+        public string Status { get { lock (gate) return status; } }
 
         public void Open()
         {
-            try
+            lock (gate)
             {
-                computer.Open();
-                var pawnIoVersion = LibreHardwareMonitor.PawnIo.PawnIo.Version.ToString();
-                Console.WriteLine($"PawnIO: installed={LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled}, version={pawnIoVersion}");
+                if (opened) return;
+                try
+                {
+                    computer.Open();
+                    opened = true;
+                    var installed = LibreHardwareMonitor.PawnIo.PawnIo.IsInstalled;
+                    status = installed ? "正常" : "正常（PawnIO 未安装）";
+                    Log($"Hardware opened. PawnIO installed={installed}, version={LibreHardwareMonitor.PawnIo.PawnIo.Version}");
+                }
+                catch (Exception ex)
+                {
+                    status = "不可用：" + ex.GetType().Name;
+                    Log($"硬件监控初始化失败: {ex.GetType().Name}: {ex.Message}");
+                }
             }
-            catch (Exception ex) { Console.WriteLine($"硬件监控初始化失败: {ex.GetType().Name}: {ex.Message}"); }
         }
 
         public void Close()
         {
-            try { computer.Close(); } catch { }
+            lock (gate)
+            {
+                if (!opened) return;
+                try { computer.Close(); } catch { }
+                opened = false;
+            }
         }
 
         public SensorValues Read()
         {
             lock (gate)
             {
+                if (!opened) return new SensorValues(null, null, null);
                 try
                 {
                     var sensors = new SensorCollector();
                     foreach (var hardware in computer.Hardware) Visit(hardware, sensors);
-                    return sensors.Build();
+                    var values = sensors.Build();
+                    if (values.FanSensors.Count == 0 && values.TemperatureC is null)
+                        status = "无传感器数据（需管理员）";
+                    return values;
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"硬件监控读取失败: {ex.GetType().Name}: {ex.Message}");
+                    status = "读取失败：" + ex.GetType().Name;
+                    Log($"硬件监控读取失败: {ex.GetType().Name}: {ex.Message}");
                     return new SensorValues(null, null, null);
                 }
             }
@@ -708,6 +871,7 @@ internal static class Program
             AddMetric(grid, "GPU 风扇", 0, 2, Color.FromArgb(255, 170, 57));
             AddMetric(grid, "主机", 1, 2, Color.FromArgb(173, 202, 224));
             AddMetric(grid, "接口", 2, 2, Color.FromArgb(173, 202, 224));
+            AddMetric(grid, "传感器", 3, 2, Color.FromArgb(101, 240, 112));
 
             timer.Tick += (_, _) => RefreshValues();
             timer.Start();
@@ -722,10 +886,11 @@ internal static class Program
             };
             Shown += (_, _) =>
             {
-                if (launchInBackground && backgroundKeepAlive)
-                {
-                    BeginInvoke(new Action(Hide));
-                }
+                if (!launchInBackground) return;
+                // A --startup launch must never flash a window. The tray icon stays visible even
+                // with keep-alive off, otherwise the process would be running with no way to reach it.
+                trayIcon.Visible = true;
+                BeginInvoke(new Action(Hide));
             };
             RefreshValues();
         }
@@ -757,7 +922,7 @@ internal static class Program
         private void SetupTray()
         {
             trayIcon.Text = "Mira System Monitor";
-            trayIcon.Icon = SystemIcons.Application;
+            trayIcon.Icon = LoadAppIcon();
             trayIcon.Visible = backgroundKeepAlive;
             trayIcon.DoubleClick += (_, _) => ShowWindow();
             var menu = new ContextMenuStrip();
@@ -769,6 +934,19 @@ internal static class Program
                 Close();
             });
             trayIcon.ContextMenuStrip = menu;
+        }
+
+        private static Icon LoadAppIcon()
+        {
+            // Read the icon embedded in the exe instead of the generic .NET application icon.
+            try
+            {
+                var path = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(path) && Icon.ExtractAssociatedIcon(path) is { } embedded)
+                    return embedded;
+            }
+            catch { }
+            return SystemIcons.Application;
         }
 
         private void ShowWindow()
@@ -827,8 +1005,17 @@ internal static class Program
         private void RefreshValues()
         {
             var status = GetLatestStatus();
-            connectionLabel.Text = status.ok ? "● 已运行  ·  HTTP 服务正常" : "○ 服务异常";
-            connectionLabel.ForeColor = status.ok ? Color.FromArgb(101, 240, 112) : Color.FromArgb(255, 92, 100);
+            var portError = !string.IsNullOrEmpty(httpBindError) ? httpBindError : discoveryBindError;
+            if (!string.IsNullOrEmpty(portError))
+            {
+                connectionLabel.Text = $"● 端口异常  ·  {portError}";
+                connectionLabel.ForeColor = Color.FromArgb(255, 92, 100);
+            }
+            else
+            {
+                connectionLabel.Text = status.ok ? "● 已运行  ·  HTTP 服务正常" : "○ 服务异常";
+                connectionLabel.ForeColor = status.ok ? Color.FromArgb(101, 240, 112) : Color.FromArgb(255, 92, 100);
+            }
             var ip = string.IsNullOrWhiteSpace(status.network.localIp) ? "电脑IP" : status.network.localIp;
             endpointLabel.Text = $"http://{ip}:{HttpPort}/api/v1/status    ·    UDP 自动发现 {DiscoveryPort}";
             Set("CPU", $"{status.cpuPercent:0.0}%");
@@ -842,6 +1029,7 @@ internal static class Program
             Set("GPU 风扇", FormatRpm(status.gpuRpm));
             Set("主机", status.host);
             Set("接口", status.network.name);
+            Set("传感器", Hardware.Status);
         }
 
         private static int ModeToIndex(string mode) => mode switch
@@ -860,7 +1048,8 @@ internal static class Program
 
         private void Set(string name, string value)
         {
-            if (values.TryGetValue(name, out var label)) label.Text = value;
+            // Assigning the same text still marks the label dirty, so compare first.
+            if (values.TryGetValue(name, out var label) && label.Text != value) label.Text = value;
         }
 
         private static string FormatRate(long bytesPerSecond)
@@ -944,7 +1133,11 @@ internal static class Program
             process.WaitForExit(5000);
             return process.ExitCode == 0;
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            Log($"计划任务{(enabled ? "创建" : "删除")}失败: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
     }
 
     private static bool AutoStartTaskExists()
