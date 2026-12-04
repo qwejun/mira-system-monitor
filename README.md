@@ -17,10 +17,25 @@
 ## 下载
 
 - Windows：`release/MiraSystemMonitorAgent.exe`
-- Android：`release/MiraSystemMonitor-0.1.0-debug.apk`
+- Android：`release/MiraSystemMonitor-0.2.0-release.apk`（正式版，401 KB）
 - 项目截图：`release/screenshots/`
 
 Android 端通过 UDP 广播自动发现电脑，不需要手动填写地址。以后可以再加手动地址、NAS 网关或 IPv6。
+
+## 构建
+
+依赖 JDK 17+ 与 Android SDK（`platforms;android-34`、`build-tools;34.0.0`），SDK 路径写在 `local.properties`。
+
+```bash
+./gradlew assembleDebug     # 调试版，不混淆
+./gradlew assembleRelease   # 正式版，R8 混淆 + 资源压缩
+```
+
+正式版签名读取仓库根目录的 `keystore.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`），该文件与 `*.jks` 已在 `.gitignore` 中排除，不会进入版本库。没有这个文件时 release 变体仍可构建，只是产物未签名。
+
+签名变更后覆盖安装会失败，需要先 `adb uninstall com.example.mirasystemmonitor`，因此同一个 `keystore.properties` 要长期保留。
+
+电脑端 EXE 用 `desktop-agent/build-exe.ps1` 重新打包；清单里的权限级别是 `asInvoker`，普通权限即可监听局域网端口。
 
 ## 当前数据
 

@@ -23,3 +23,9 @@ device-*.png
 !release/*.apk
 !release/screenshots/
 !release/screenshots/*.png
+
+# local signing material (never commit)
+keystore.properties
+*.jks
+*.keystore
+local.properties
