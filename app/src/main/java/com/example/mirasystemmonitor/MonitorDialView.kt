@@ -1,19 +1,22 @@
 package com.example.mirasystemmonitor
 
 import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Rect
-import android.graphics.LinearGradient
-import android.graphics.Shader
-import android.graphics.Typeface
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -37,22 +40,74 @@ class MonitorDialView @JvmOverloads constructor(
     private val uploadWave = Path()
     private val downloadHistory = FloatArray(WAVE_SAMPLES)
     private val uploadHistory = FloatArray(WAVE_SAMPLES)
+
+    // Reused across frames: allocating these inside onDraw was the main source of GC churn.
+    private val arcBounds = RectF()
+    private val litTicks = Path()
+    private val dashTicks = Path()
+    private val coolPath = Path()
+    private val warmPath = Path()
+    private val fanBladePath = Path()
+    private val designRect = RectF(0f, 0f, design, design)
+    private val connBoundsA = RectF(169f, 122f, 181f, 130f)
+    private val connBoundsB = RectF(184f, 123f, 190f, 132f)
+    private val clockFormat = SimpleDateFormat("HH:mm", Locale.US)
+    private var clockText = ""
+    private var clockMinute = -1L
+    private val sansTypeface: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    // Gradients are immutable for a given geometry; rebuilding them per frame forced a
+    // shader upload 40 times per second.
+    private val downloadFillShader: LinearGradient by lazy {
+        LinearGradient(0f, 85f, 0f, 113f, Color.argb(150, 56, 207, 255), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+    }
+    private val uploadFillShader: LinearGradient by lazy {
+        LinearGradient(0f, 85f, 0f, 113f, Color.argb(150, 255, 92, 100), Color.TRANSPARENT, Shader.TileMode.CLAMP)
+    }
+    private val waveFillPath = Path()
+
+    // Geometry of the 360dp design space inside the view; the plate is rasterised by
+    // buildStaticBitmap() into a separate layer.
+    private var layerScale = 1f
+    private var layerOffsetX = 0f
+    private var layerOffsetY = 0f
+
     private val ticker = object : Runnable {
         override fun run() {
             if (!isAttachedToWindow || visibility != VISIBLE) return
             val now = android.os.SystemClock.uptimeMillis()
-            elapsedMs += if (lastFrameMs == 0L) 33L else (now - lastFrameMs).coerceIn(0L, 100L)
+            elapsedMs += if (lastFrameMs == 0L) FRAME_INTERVAL_MS else (now - lastFrameMs).coerceIn(0L, 120L)
             lastFrameMs = now
-            displayedCpu = approach(displayedCpu, snapshot.cpuPercent, 0.12f)
-            displayedMemory = approach(displayedMemory, snapshot.memoryPercent, 0.12f)
-            invalidate()
-            postDelayed(this, 33L)
+
+            val previousCpu = displayedCpu
+            val previousMemory = displayedMemory
+            displayedCpu = approach(displayedCpu, snapshot.cpuPercent, 0.45f)
+            displayedMemory = approach(displayedMemory, snapshot.memoryPercent, 0.45f)
+            val minute = System.currentTimeMillis() / 60_000L
+            val clockDirty = minute != clockMinute
+
+            val animating = displayedCpu != previousCpu ||
+                displayedMemory != previousMemory ||
+                clockDirty ||
+                fanIsSpinning()
+            if (animating) {
+                invalidate()
+                postDelayed(this, FRAME_INTERVAL_MS)
+            } else {
+                // Idle: nothing on screen changes, so stop rasterising entirely.
+                postDelayed(this, IDLE_INTERVAL_MS)
+            }
         }
     }
 
+    private fun fanIsSpinning(): Boolean {
+        val rpm = snapshot.chassisRpm ?: snapshot.psuRpm ?: snapshot.gpuRpm
+        val percent = if (rpm == null) snapshot.gpuPercent else null
+        return (rpm != null && rpm > 0) || (percent != null && percent > 0f)
+    }
+
     init {
-        // Software rendering keeps the neon halo consistent on Android 5.1.
-        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        // Hardware rendering: setShadowLayer blurs are CPU-only on 5.1, so the halo is
+        // built from layered strokes instead (see glowPath/glowArc).
         background = BitmapFactory.decodeResource(resources, R.drawable.monitor_background)
     }
 
@@ -88,55 +143,136 @@ class MonitorDialView @JvmOverloads constructor(
         super.onDetachedFromWindow()
     }
 
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            layerScale = min(w / design, h / design)
+            layerOffsetX = (w - design * layerScale) / 2f
+            layerOffsetY = (h - design * layerScale) / 2f
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val scale = min(width / design, height / design)
+        // The plate lives in its own ImageView, so only the moving parts are redrawn here.
         canvas.save()
-        canvas.translate((width - design * scale) / 2f, (height - design * scale) / 2f)
-        canvas.scale(scale, scale)
-        drawDashboard(canvas)
+        canvas.translate(layerOffsetX, layerOffsetY)
+        canvas.scale(layerScale, layerScale)
+        drawDynamic(canvas)
         canvas.restore()
     }
 
-    private fun drawDashboard(canvas: Canvas) {
+    /** Renders the immutable plate at native pixel size for the backing ImageView. */
+    fun buildStaticBitmap(width: Int, height: Int): Bitmap? {
+        if (width <= 0 || height <= 0) return null
+        layerScale = min(width / design, height / design)
+        layerOffsetX = (width - design * layerScale) / 2f
+        layerOffsetY = (height - design * layerScale) / 2f
+
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
         canvas.drawColor(Color.rgb(15, 15, 15))
+        canvas.save()
+        canvas.translate(layerOffsetX, layerOffsetY)
+        canvas.scale(layerScale, layerScale)
         // The supplied plate already contains the circular bezel and divider lines.
-        canvas.drawBitmap(background, Rect(0, 6, background.width, 489), RectF(0f, 0f, design, design), backgroundPaint)
-        drawNetworkPanel(canvas)
-        drawGauge(canvas, 87f, 182f, 68f, displayedCpu, Color.rgb(101, 240, 112), "CPU", if (snapshot.connected) "${percent(displayedCpu)}%" else "--")
-        drawGauge(canvas, 273f, 182f, 68f, displayedMemory, Color.rgb(255, 170, 57), "RAM", if (snapshot.connected) "${percent(displayedMemory)}%" else "--")
-        drawConnectionMark(canvas)
-        drawBottomPanel(canvas)
+        canvas.drawBitmap(background, Rect(0, 6, background.width, 489), designRect, backgroundPaint)
+        drawNetworkStatic(canvas)
+        drawGaugeStatic(canvas, 87f, 182f, 68f, GREEN, "CPU", true)
+        drawGaugeStatic(canvas, 273f, 182f, 68f, ORANGE, "RAM", false)
+        drawBottomStatic(canvas)
+        canvas.restore()
+        return bitmap
     }
 
-    private fun drawNetworkPanel(canvas: Canvas) {
-        val cyan = Color.rgb(56, 207, 255)
-        val red = Color.rgb(255, 92, 100)
+    private fun drawDynamic(canvas: Canvas) {
+        drawNetworkDynamic(canvas)
+        drawGaugeDynamic(canvas, 87f, 182f, 68f, displayedCpu, GREEN, "CPU", snapshot.connected)
+        drawGaugeDynamic(canvas, 273f, 182f, 68f, displayedMemory, ORANGE, "RAM", snapshot.connected)
+        drawConnectionMark(canvas)
+        drawBottomDynamic(canvas)
+    }
+
+    // ---------- static layer ----------
+
+    private fun drawNetworkStatic(canvas: Canvas) {
         // These accents follow the same circular boundary as the supplied plate.
         // Using two small ellipses made them look like detached eyebrows.
         val rim = RectF(4f, 4f, 356f, 356f)
-        glowArc(canvas, rim, 205f, 61f, cyan, 2.5f)
-        glowArc(canvas, rim, 274f, 61f, red, 2.5f)
-        drawSpeed(canvas, 101f, 69f, "↓", if (snapshot.connected) speed(snapshot.downloadBytesPerSecond) else "--", snapshot.downloadBytesPerSecond, cyan)
-        drawSpeed(canvas, 259f, 69f, "↑", if (snapshot.connected) speed(snapshot.uploadBytesPerSecond) else "--", snapshot.uploadBytesPerSecond, red)
-        drawWave(canvas, downloadWave, downloadHistory, 37f, 82f, 122f, cyan, snapshot.downloadBytesPerSecond)
-        drawWave(canvas, uploadWave, uploadHistory, 201f, 82f, 122f, red, snapshot.uploadBytesPerSecond)
+        glowArc(canvas, rim, 205f, 61f, CYAN, 2.5f)
+        glowArc(canvas, rim, 274f, 61f, RED, 2.5f)
     }
 
-    private fun drawGauge(canvas: Canvas, cx: Float, cy: Float, radius: Float, value: Float, color: Int, label: String, valueText: String) {
-        val start = 140f
-        val sweep = 260f
+    private fun drawGaugeStatic(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        color: Int,
+        label: String,
+        cpu: Boolean
+    ) {
+        arcBounds.set(cx - radius, cy - radius, cx + radius, cy + radius)
         stroke(Color.argb(95, Color.red(color), Color.green(color), Color.blue(color)), 3.8f)
-        canvas.drawArc(RectF(cx - radius, cy - radius, cx + radius, cy + radius), start, sweep, false, paint)
-        val progressSweep = sweep * (value / 100f).coerceIn(0f, 1f)
-        glowArc(canvas, RectF(cx - radius, cy - radius, cx + radius, cy + radius), start, progressSweep, color, 4.2f)
-        drawGaugeEndpoint(canvas, cx, cy, radius, start + progressSweep, color)
-        drawTicks(canvas, cx, cy, radius, value, color)
-        drawChipIcon(canvas, cx, cy - 31f, color, label == "CPU")
+        canvas.drawArc(arcBounds, GAUGE_START, GAUGE_SWEEP, false, paint)
+
+        // All 34 tick slots are baked into one path; the lit subset is drawn per frame.
+        dashTicks.reset()
+        buildTicks(dashTicks, cx, cy, radius)
+        line(dashTicks, Color.rgb(26, 56, 51), 2f, canvas)
+
+        drawChipIcon(canvas, cx, cy - 31f, color, cpu)
         text(canvas, label, cx, cy + 2f, 14f, Color.WHITE, Paint.Align.CENTER)
+    }
+
+    private fun buildTicks(path: Path, cx: Float, cy: Float, radius: Float) {
+        for (i in 0 until TICK_COUNT) {
+            val angle = Math.toRadians((GAUGE_START + i * (GAUGE_SWEEP / (TICK_COUNT - 1))).toDouble())
+            val r1 = radius - 10f
+            val r2 = radius - if (i % 5 == 0) 2f else 6f
+            val c = cos(angle).toFloat()
+            val s = sin(angle).toFloat()
+            path.moveTo(cx + c * r1, cy + s * r1)
+            path.lineTo(cx + c * r2, cy + s * r2)
+        }
+    }
+
+    // ---------- dynamic layer ----------
+
+    private fun drawGaugeDynamic(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        value: Float,
+        color: Int,
+        label: String,
+        connected: Boolean
+    ) {
+        val progressSweep = GAUGE_SWEEP * (value / 100f).coerceIn(0f, 1f)
+        if (progressSweep > 0f) {
+            arcBounds.set(cx - radius, cy - radius, cx + radius, cy + radius)
+            glowArc(canvas, arcBounds, GAUGE_START, progressSweep, color, 4.2f)
+            drawGaugeEndpoint(canvas, cx, cy, radius, GAUGE_START + progressSweep, color)
+
+            // Single path + single shadow layer instead of one per lit tick.
+            litTicks.reset()
+            val lastLit = ((TICK_COUNT - 1) * (value / 100f)).toInt().coerceIn(-1, TICK_COUNT - 1)
+            for (i in 0..lastLit) {
+                val angle = Math.toRadians((GAUGE_START + i * (GAUGE_SWEEP / (TICK_COUNT - 1))).toDouble())
+                val r1 = radius - 10f
+                val r2 = radius - if (i % 5 == 0) 2f else 6f
+                val c = cos(angle).toFloat()
+                val s = sin(angle).toFloat()
+                litTicks.moveTo(cx + c * r1, cy + s * r1)
+                litTicks.lineTo(cx + c * r2, cy + s * r2)
+            }
+            if (lastLit >= 0) line(litTicks, color, 2.2f, canvas)
+        }
+
+        val valueText = if (connected) "${percent(value)}%" else "--"
         glowingText(canvas, valueText, cx, cy + 20f, 16f, Color.WHITE, Paint.Align.CENTER)
         if (label == "RAM") {
-            val memoryText = if (snapshot.connected && snapshot.memoryTotalBytes > 0L) {
+            val memoryText = if (connected && snapshot.memoryTotalBytes > 0L) {
                 formatBytes(snapshot.memoryUsedBytes) + " / " + formatBytes(snapshot.memoryTotalBytes)
             } else {
                 "-- / --"
@@ -145,74 +281,94 @@ class MonitorDialView @JvmOverloads constructor(
         }
     }
 
-    private fun drawTicks(canvas: Canvas, cx: Float, cy: Float, radius: Float, value: Float, color: Int) {
-        val total = 34
-        for (i in 0 until total) {
-            val angle = Math.toRadians((140f + i * (260f / (total - 1))).toDouble())
-            val r1 = radius - 10f
-            val r2 = radius - if (i % 5 == 0) 2f else 6f
-            val x1 = cx + cos(angle).toFloat() * r1
-            val y1 = cy + sin(angle).toFloat() * r1
-            val x2 = cx + cos(angle).toFloat() * r2
-            val y2 = cy + sin(angle).toFloat() * r2
-            if (i <= (total - 1) * value / 100f) glowLine(canvas, color, 2.2f, x1, y1, x2, y2, 3f)
-            else line(canvas, Color.rgb(26, 56, 51), 2f, x1, y1, x2, y2)
-        }
+    private fun drawNetworkDynamic(canvas: Canvas) {
+        drawSpeed(canvas, 101f, 69f, "↓", if (snapshot.connected) speed(snapshot.downloadBytesPerSecond) else "--", snapshot.downloadBytesPerSecond, CYAN)
+        drawSpeed(canvas, 259f, 69f, "↑", if (snapshot.connected) speed(snapshot.uploadBytesPerSecond) else "--", snapshot.uploadBytesPerSecond, RED)
+        drawWave(canvas, downloadWave, downloadHistory, 37f, 82f, 122f, CYAN, snapshot.downloadBytesPerSecond)
+        drawWave(canvas, uploadWave, uploadHistory, 201f, 82f, 122f, RED, snapshot.uploadBytesPerSecond)
     }
 
     private fun drawConnectionMark(canvas: Canvas) {
         val color = if (snapshot.connected) Color.rgb(173, 202, 224) else Color.rgb(90, 95, 106)
         stroke(color, 1.1f)
-        canvas.drawRoundRect(RectF(169f, 122f, 181f, 130f), 0.8f, 0.8f, paint)
+        canvas.drawRoundRect(connBoundsA, 0.8f, 0.8f, paint)
         line(canvas, color, 1f, 175f, 130f, 175f, 132f)
         line(canvas, color, 1f, 172f, 132f, 178f, 132f)
-        canvas.drawRoundRect(RectF(184f, 123f, 190f, 132f), 0.7f, 0.7f, paint)
+        canvas.drawRoundRect(connBoundsB, 0.7f, 0.7f, paint)
         fillCircle(canvas, color, 187f, 129.8f, 0.65f, 0f)
         text(canvas, "SYSTEM", 180f, 244f, 6.5f, color, Paint.Align.CENTER)
         text(canvas, "STATUS", 180f, 252f, 6.5f, color, Paint.Align.CENTER)
     }
 
-    private fun drawBottomPanel(canvas: Canvas) {
-        val cyan = Color.rgb(75, 217, 255)
-        val orange = Color.rgb(255, 137, 68)
-        val coolPath = Path().apply {
-            moveTo(29f, 276f)
-            cubicTo(52f, 302f, 77f, 329f, 99f, 329f)
-            cubicTo(116f, 329f, 122f, 304f, 141f, 304f)
-            cubicTo(153f, 304f, 168f, 304f, 180f, 304f)
+    private fun drawBottomStatic(canvas: Canvas) {
+        coolPath.reset()
+        coolPath.moveTo(29f, 276f)
+        coolPath.cubicTo(52f, 302f, 77f, 329f, 99f, 329f)
+        coolPath.cubicTo(116f, 329f, 122f, 304f, 141f, 304f)
+        coolPath.cubicTo(153f, 304f, 168f, 304f, 180f, 304f)
+        warmPath.reset()
+        warmPath.moveTo(180f, 304f)
+        warmPath.cubicTo(192f, 304f, 207f, 304f, 219f, 304f)
+        warmPath.cubicTo(238f, 304f, 244f, 329f, 261f, 329f)
+        warmPath.cubicTo(283f, 329f, 308f, 302f, 331f, 276f)
+        drawNeonPath(canvas, coolPath, CYAN)
+        drawNeonPath(canvas, warmPath, ORANGE_GLOW)
+
+        // Thermometer housing and fan cage never change.
+        stroke(CYAN, 1.3f)
+        paint.setShadowLayer(4f, 0f, 0f, CYAN)
+        canvas.drawRoundRect(RectF(72f - 2.2f, 287f - 9f, 72f + 2.2f, 287f + 3f), 2.2f, 2.2f, paint)
+        canvas.drawCircle(72f, 287f + 5f, 4.3f, paint)
+        paint.clearShadowLayer()
+        line(canvas, CYAN, 1.4f, 72f, 287f - 5.5f, 72f, 287f + 5f)
+        line(canvas, CYAN, 0.9f, 72f + 4.5f, 287f - 5f, 72f + 7f, 287f - 5f)
+        line(canvas, CYAN, 0.9f, 72f + 4.5f, 287f - 1f, 72f + 7f, 287f - 1f)
+
+        stroke(ORANGE_ICON, 1.2f)
+        paint.setShadowLayer(4f, 0f, 0f, ORANGE_ICON)
+        canvas.drawCircle(208f, 286f, 8.5f, paint)
+        canvas.drawCircle(208f, 286f, 1.7f, paint)
+        paint.clearShadowLayer()
+
+        text(canvas, "MONITORING", 180f, 319f, 7.5f, Color.rgb(143, 158, 177), Paint.Align.CENTER)
+        listOf("机箱" to 284f, "电源" to 297f, "GPU" to 310f).forEach { (label, y) ->
+            text(canvas, label, 239f, y, 5.2f, Color.rgb(190, 166, 122), Paint.Align.LEFT)
         }
-        val warmPath = Path().apply {
-            moveTo(180f, 304f)
-            cubicTo(192f, 304f, 207f, 304f, 219f, 304f)
-            cubicTo(238f, 304f, 244f, 329f, 261f, 329f)
-            cubicTo(283f, 329f, 308f, 302f, 331f, 276f)
-        }
-        drawNeonPath(canvas, coolPath, cyan)
-        drawNeonPath(canvas, warmPath, orange)
-        val orangeIcon = Color.rgb(255, 170, 57)
-        drawThermometerIcon(canvas, 72f, 287f, cyan, snapshot.temperatureC)
+    }
+
+    private fun drawBottomDynamic(canvas: Canvas) {
+        drawThermometerDynamic(canvas, 72f, 287f, CYAN, snapshot.temperatureC)
         val fanRpmForIcon = snapshot.chassisRpm ?: snapshot.psuRpm ?: snapshot.gpuRpm
         val fanPercentForIcon = if (fanRpmForIcon == null) snapshot.gpuPercent else null
-        drawFanIcon(canvas, 208f, 286f, orangeIcon, fanRpmForIcon, fanPercentForIcon)
+        drawFanBlades(canvas, 208f, 286f, ORANGE_ICON, fanRpmForIcon, fanPercentForIcon)
+
         val temperature = if (snapshot.connected) {
-            snapshot.temperatureC?.let { "%.0f°C".format(it) } ?: "--"
+            snapshot.temperatureC?.let { String.format(Locale.US, "%.0f°C", it) } ?: "--"
         } else {
             "--"
         }
-        val fans = listOf(
-            "机箱" to snapshot.chassisRpm,
-            "电源" to snapshot.psuRpm,
-            "GPU" to snapshot.gpuRpm
-        )
-        glowingText(canvas, temperature, 107f, 291f, 8.5f, Color.rgb(188, 211, 225), Paint.Align.CENTER)
-        fans.forEachIndexed { index, (label, rpm) ->
+        text(canvas, temperature, 107f, 291f, 8.5f, Color.rgb(188, 211, 225), Paint.Align.CENTER)
+
+        val fans = listOf(snapshot.chassisRpm, snapshot.psuRpm, snapshot.gpuRpm)
+        fans.forEachIndexed { index, rpm ->
             val y = 284f + index * 13f
-            text(canvas, label, 239f, y, 5.2f, Color.rgb(190, 166, 122), Paint.Align.LEFT)
-            glowingText(canvas, if (snapshot.connected) rpm?.let { "$it" } ?: "--" else "--", 281f, y, 6.2f, Color.rgb(236, 198, 132), Paint.Align.RIGHT)
+            text(
+                canvas,
+                if (snapshot.connected) rpm?.let { "$it" } ?: "--" else "--",
+                281f,
+                y,
+                6.2f,
+                Color.rgb(236, 198, 132),
+                Paint.Align.RIGHT
+            )
         }
-        text(canvas, "MONITORING", 180f, 319f, 7.5f, Color.rgb(143, 158, 177), Paint.Align.CENTER)
-        val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date())
-        glowingText(canvas, clock, 180f, 343f, 20f, Color.WHITE, Paint.Align.CENTER)
+
+        val minute = System.currentTimeMillis() / 60_000L
+        if (minute != clockMinute) {
+            clockMinute = minute
+            clockText = clockFormat.format(Date())
+        }
+        glowingText(canvas, clockText, 180f, 343f, 20f, Color.WHITE, Paint.Align.CENTER)
     }
 
     private fun drawNeonPath(canvas: Canvas, path: Path, color: Int) {
@@ -222,43 +378,29 @@ class MonitorDialView @JvmOverloads constructor(
         glowPath(canvas, path, color, 0.9f, 1.5f)
     }
 
-    private fun drawThermometerIcon(canvas: Canvas, cx: Float, cy: Float, color: Int, temperatureC: Float?) {
-        val temperature = temperatureC?.coerceIn(0f, 100f)
-        val pulse = if (temperature != null) {
-            0.82f + 0.18f * ((sin(elapsedMs / 520f) + 1f) / 2f)
-        } else 0f
-        if (temperature != null) {
-            val fillHeight = 7f + temperature / 100f * 10f
-            fillCircle(canvas, color, cx, cy + 5f, 3.2f, 2.5f * pulse)
-            stroke(color, 2.1f)
-            paint.setShadowLayer(3f * pulse, 0f, 0f, color)
-            line(canvas, color, 2.1f, cx, cy + 4f, cx, cy - 9f + fillHeight)
-            paint.clearShadowLayer()
-        }
-        stroke(color, 1.3f)
-        paint.setShadowLayer(4f, 0f, 0f, color)
-        canvas.drawRoundRect(RectF(cx - 2.2f, cy - 9f, cx + 2.2f, cy + 3f), 2.2f, 2.2f, paint)
-        canvas.drawCircle(cx, cy + 5f, 4.3f, paint)
+    private fun drawThermometerDynamic(canvas: Canvas, cx: Float, cy: Float, color: Int, temperatureC: Float?) {
+        val temperature = temperatureC?.coerceIn(0f, 100f) ?: return
+        val fillHeight = 7f + temperature / 100f * 10f
+        // No continuous pulse: the display idles without redrawing, so animation would stall.
+        fillCircle(canvas, color, cx, cy + 5f, 3.2f, 0f)
+        stroke(color, 2.1f)
+        paint.setShadowLayer(3f, 0f, 0f, color)
+        canvas.drawLine(cx, cy + 4f, cx, cy - 9f + fillHeight, paint)
         paint.clearShadowLayer()
-        line(canvas, color, 1.4f, cx, cy - 5.5f, cx, cy + 5f)
-        line(canvas, color, 0.9f, cx + 4.5f, cy - 5f, cx + 7f, cy - 5f)
-        line(canvas, color, 0.9f, cx + 4.5f, cy - 1f, cx + 7f, cy - 1f)
     }
 
-    private fun drawFanIcon(canvas: Canvas, cx: Float, cy: Float, color: Int, fanRpm: Int?, fanPercent: Float?) {
-        stroke(color, 1.2f)
-        paint.setShadowLayer(4f, 0f, 0f, color)
-        canvas.drawCircle(cx, cy, 8.5f, paint)
-        canvas.drawCircle(cx, cy, 1.7f, paint)
-        paint.clearShadowLayer()
+    private fun drawFanBlades(canvas: Canvas, cx: Float, cy: Float, color: Int, fanRpm: Int?, fanPercent: Float?) {
         val visibleRevolutionsPerSecond = when {
             fanRpm != null && fanRpm > 0 -> fanRpm.coerceIn(300, 2400) / 1200f
             fanPercent != null && fanPercent > 0f -> (fanPercent.coerceIn(1f, 100f) / 100f) * 1.8f
             else -> 0f
         }
-        val rotation = (elapsedMs / 1000f * visibleRevolutionsPerSecond * 360f) % 360f
+        // Blades stay drawn at 0 RPM; only the rotation stops.
+        val rotation = if (visibleRevolutionsPerSecond <= 0f) 0f
+        else (elapsedMs / 1000.0 * visibleRevolutionsPerSecond * 360.0 % 360.0).toFloat()
         canvas.save()
         canvas.rotate(rotation, cx, cy)
+        fanBladePath.reset()
         for (i in 0 until 4) {
             val angle = Math.toRadians((i * 90f - 20f).toDouble())
             val tipX = cx + cos(angle).toFloat() * 6.8f
@@ -266,12 +408,10 @@ class MonitorDialView @JvmOverloads constructor(
             val sideAngle = angle + Math.toRadians(62.0)
             val sideX = cx + cos(sideAngle).toFloat() * 3.2f
             val sideY = cy + sin(sideAngle).toFloat() * 3.2f
-            val path = Path().apply {
-                moveTo(cx, cy)
-                quadTo(sideX, sideY, tipX, tipY)
-            }
-            glowPath(canvas, path, color, 1.2f, 3f)
+            fanBladePath.moveTo(cx, cy)
+            fanBladePath.quadTo(sideX, sideY, tipX, tipY)
         }
+        glowPath(canvas, fanBladePath, color, 1.2f, 3f)
         canvas.restore()
     }
 
@@ -280,7 +420,7 @@ class MonitorDialView @JvmOverloads constructor(
         val x = cx + cos(angle).toFloat() * radius
         val y = cy + sin(angle).toFloat() * radius
         fillCircle(canvas, color, x, y, 2.2f, 5f)
-        fillCircle(canvas, Color.WHITE, x, y, 0.75f, 2f)
+        fillCircle(canvas, Color.WHITE, x, y, 0.75f, 0f)
     }
 
     private fun drawChipIcon(canvas: Canvas, cx: Float, cy: Float, color: Int, cpu: Boolean) {
@@ -320,44 +460,38 @@ class MonitorDialView @JvmOverloads constructor(
         path.reset()
         val baseline = top + 24f
         val isIdle = amount < IDLE_BYTES_PER_SECOND
-        val points = ArrayList<Pair<Float, Float>>()
-        for (i in history.indices) {
-            val x = left + width * i / history.lastIndex
-            val level = if (isIdle) 0f else history[i]
-            val y = baseline - level * 18f
-            points += x to y
-        }
-        path.moveTo(points.first().first, points.first().second)
-        for (i in 0 until points.lastIndex) {
-            val p0 = points[(i - 1).coerceAtLeast(0)]
-            val p1 = points[i]
-            val p2 = points[i + 1]
-            val p3 = points[(i + 2).coerceAtMost(points.lastIndex)]
+        val step = width / history.lastIndex
+        path.moveTo(left, baseline)
+        // Catmull-Rom style cubic segments built inline, no intermediate point list.
+        for (i in 0 until history.lastIndex) {
+            val x0 = left + step * (i - 1).coerceAtLeast(0)
+            val y0 = baseline - (if (isIdle) 0f else history[(i - 1).coerceAtLeast(0)]) * 18f
+            val x1 = left + step * i
+            val y1 = baseline - (if (isIdle) 0f else history[i]) * 18f
+            val x2 = left + step * (i + 1)
+            val y2 = baseline - (if (isIdle) 0f else history[i + 1]) * 18f
+            val x3 = left + step * (i + 2).coerceAtMost(history.lastIndex)
+            val y3 = baseline - (if (isIdle) 0f else history[(i + 2).coerceAtMost(history.lastIndex)]) * 18f
             path.cubicTo(
-                p1.first + (p2.first - p0.first) / 6f,
-                p1.second + (p2.second - p0.second) / 6f,
-                p2.first - (p3.first - p1.first) / 6f,
-                p2.second - (p3.second - p1.second) / 6f,
-                p2.first,
-                p2.second
+                x1 + (x2 - x0) / 6f,
+                y1 + (y2 - y0) / 6f,
+                x2 - (x3 - x1) / 6f,
+                y2 - (y3 - y1) / 6f,
+                x2,
+                y2
             )
         }
+
         val fillBottom = baseline + 7f
-        val fill = Path(path).apply {
-            lineTo(left + width, fillBottom)
-            lineTo(left, fillBottom)
-            close()
-        }
-        paint.reset()
-        paint.isAntiAlias = true
+        waveFillPath.set(path)
+        waveFillPath.lineTo(left + width, fillBottom)
+        waveFillPath.lineTo(left, fillBottom)
+        waveFillPath.close()
         paint.style = Paint.Style.FILL
-        paint.shader = LinearGradient(
-            0f, top + 3f, 0f, fillBottom,
-            Color.argb(150, Color.red(color), Color.green(color), Color.blue(color)),
-            Color.TRANSPARENT,
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawPath(fill, paint)
+        paint.color = Color.WHITE
+        paint.isAntiAlias = true
+        paint.shader = if (color == CYAN) downloadFillShader else uploadFillShader
+        canvas.drawPath(waveFillPath, paint)
         paint.shader = null
         glowPath(canvas, path, color, 1.5f, 6f)
     }
@@ -375,26 +509,33 @@ class MonitorDialView @JvmOverloads constructor(
     }
 
     private fun drawSpeed(canvas: Canvas, centerX: Float, baseline: Float, arrow: String, value: String, bytesPerSecond: Long, color: Int) {
+        val main = "$arrow $value"
         textPaint.reset()
         textPaint.isAntiAlias = true
-        textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        textPaint.typeface = sansTypeface
         textPaint.textSize = 16f
-        val main = "$arrow $value"
+        textPaint.color = color
+        textPaint.textAlign = Paint.Align.LEFT
         val mainWidth = textPaint.measureText(main)
-        textPaint.textSize = 7.5f
         val unit = if (value == "--") "MB/s"
         else if (bytesPerSecond < 1_000_000L) "KB/s" else "MB/s"
+        textPaint.textSize = 7.5f
         val unitWidth = textPaint.measureText(unit)
         val gap = 4f
         val start = centerX - (mainWidth + gap + unitWidth) / 2f
-        glowingText(canvas, main, start, baseline, 16f, color, Paint.Align.LEFT)
-        text(canvas, unit, start + mainWidth + gap, baseline, 7.5f, Color.rgb(166, 178, 190), Paint.Align.LEFT)
+        textPaint.textSize = 16f
+        textPaint.setShadowLayer(5f, 0f, 0f, color)
+        canvas.drawText(main, start, baseline, textPaint)
+        textPaint.clearShadowLayer()
+        textPaint.textSize = 7.5f
+        textPaint.color = Color.rgb(166, 178, 190)
+        canvas.drawText(unit, start + mainWidth + gap, baseline, textPaint)
     }
 
     private fun text(canvas: Canvas, value: String, x: Float, y: Float, size: Float, color: Int, align: Paint.Align) {
         textPaint.reset()
         textPaint.isAntiAlias = true
-        textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        textPaint.typeface = sansTypeface
         textPaint.textSize = size
         textPaint.color = color
         textPaint.textAlign = align
@@ -404,7 +545,7 @@ class MonitorDialView @JvmOverloads constructor(
     private fun glowingText(canvas: Canvas, value: String, x: Float, y: Float, size: Float, color: Int, align: Paint.Align) {
         textPaint.reset()
         textPaint.isAntiAlias = true
-        textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        textPaint.typeface = sansTypeface
         textPaint.textSize = size
         textPaint.color = color
         textPaint.textAlign = align
@@ -414,12 +555,12 @@ class MonitorDialView @JvmOverloads constructor(
     }
 
     private fun stroke(color: Int, width: Float) {
-        paint.reset()
-        paint.isAntiAlias = true
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = width
         paint.strokeCap = Paint.Cap.ROUND
         paint.color = color
+        paint.isAntiAlias = true
+        paint.shader = null
     }
 
     private fun line(canvas: Canvas, color: Int, width: Float, x1: Float, y1: Float, x2: Float, y2: Float) {
@@ -427,36 +568,54 @@ class MonitorDialView @JvmOverloads constructor(
         canvas.drawLine(x1, y1, x2, y2, paint)
     }
 
-    private fun glowArc(canvas: Canvas, bounds: RectF, start: Float, sweep: Float, color: Int, width: Float) {
+    private fun line(path: Path, color: Int, width: Float, canvas: Canvas) {
         stroke(color, width)
-        paint.setShadowLayer(6f, 0f, 0f, color)
+        canvas.drawPath(path, paint)
+    }
+
+    private fun glowArc(canvas: Canvas, bounds: RectF, start: Float, sweep: Float, color: Int, width: Float) {
+        stroke(color, width + 3f)
+        paint.color = alphaOf(color, 0.14f)
         canvas.drawArc(bounds, start, sweep, false, paint)
-        paint.clearShadowLayer()
+        stroke(color, width + 1.4f)
+        paint.color = alphaOf(color, 0.32f)
+        canvas.drawArc(bounds, start, sweep, false, paint)
+        stroke(color, width)
+        canvas.drawArc(bounds, start, sweep, false, paint)
     }
 
     private fun glowPath(canvas: Canvas, path: Path, color: Int, width: Float, glow: Float) {
-        stroke(color, width)
-        paint.setShadowLayer(glow, 0f, 0f, color)
+        // Two faint, slightly wider passes read as a halo without a CPU blur.
+        stroke(color, width + glow * 0.5f)
+        paint.color = alphaOf(color, 0.14f)
         canvas.drawPath(path, paint)
-        paint.clearShadowLayer()
-    }
-
-    private fun glowLine(canvas: Canvas, color: Int, width: Float, x1: Float, y1: Float, x2: Float, y2: Float, glow: Float) {
+        stroke(color, width + glow * 0.22f)
+        paint.color = alphaOf(color, 0.32f)
+        canvas.drawPath(path, paint)
         stroke(color, width)
-        paint.setShadowLayer(glow, 0f, 0f, color)
-        canvas.drawLine(x1, y1, x2, y2, paint)
-        paint.clearShadowLayer()
+        canvas.drawPath(path, paint)
     }
 
     private fun fillCircle(canvas: Canvas, color: Int, x: Float, y: Float, radius: Float, glow: Float) {
-        paint.reset()
-        paint.isAntiAlias = true
         paint.style = Paint.Style.FILL
         paint.color = color
-        if (glow > 0f) paint.setShadowLayer(glow, 0f, 0f, color)
+        paint.isAntiAlias = true
+        paint.shader = null
+        if (glow > 0f) {
+            paint.color = alphaOf(color, 0.18f)
+            canvas.drawCircle(x, y, radius + glow, paint)
+            paint.color = alphaOf(color, 0.42f)
+            canvas.drawCircle(x, y, radius + glow * 0.45f, paint)
+            paint.color = color
+        }
         canvas.drawCircle(x, y, radius, paint)
-        paint.clearShadowLayer()
     }
+
+    private fun alphaOf(color: Int, factor: Float): Int =
+        Color.argb(
+            (Color.alpha(color) * factor).toInt().coerceIn(0, 255),
+            Color.red(color), Color.green(color), Color.blue(color)
+        )
 
     private fun percent(value: Float): String = value.coerceIn(0f, 100f).toInt().toString()
     private fun approach(current: Float, target: Float, factor: Float): Float {
@@ -467,15 +626,31 @@ class MonitorDialView @JvmOverloads constructor(
         val safeBytes = bytes.coerceAtLeast(0L)
         return if (safeBytes < 1_000_000L) {
             val kilobytesPerSecond = safeBytes / 1_000f
-            if (kilobytesPerSecond < 1f) "0" else "%.0f".format(kilobytesPerSecond)
+            if (kilobytesPerSecond < 1f) "0" else String.format(Locale.US, "%.0f", kilobytesPerSecond)
         } else {
-            "%.1f".format(safeBytes / 1_000_000f)
+            String.format(Locale.US, "%.1f", safeBytes / 1_000_000f)
         }
     }
-    private fun formatBytes(bytes: Long): String = if (bytes >= 1_000_000_000L) "%.1f GB".format(bytes / 1_000_000_000f) else "%.0f MB".format(bytes / 1_000_000f)
+    private fun formatBytes(bytes: Long): String = if (bytes >= 1_000_000_000L) {
+        String.format(Locale.US, "%.1f GB", bytes / 1_000_000_000f)
+    } else {
+        String.format(Locale.US, "%.0f MB", bytes / 1_000_000f)
+    }
 
     private companion object {
         const val WAVE_SAMPLES = 13
         const val IDLE_BYTES_PER_SECOND = 1_000L
+        const val FRAME_INTERVAL_MS = 50L
+        const val IDLE_INTERVAL_MS = 250L
+        const val TICK_COUNT = 34
+        const val GAUGE_START = 140f
+        const val GAUGE_SWEEP = 260f
+
+        val CYAN = Color.rgb(56, 207, 255)
+        val RED = Color.rgb(255, 92, 100)
+        val GREEN = Color.rgb(101, 240, 112)
+        val ORANGE = Color.rgb(255, 170, 57)
+        val ORANGE_GLOW = Color.rgb(255, 137, 68)
+        val ORANGE_ICON = Color.rgb(255, 170, 57)
     }
 }

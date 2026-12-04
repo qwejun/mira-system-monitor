@@ -3,45 +3,43 @@ package com.example.mirasystemmonitor
 data class MonitorSnapshot(
     val connected: Boolean = false,
     val host: String = "MIRA-PC",
-    val cpuPercent: Float = 54f,
-    val memoryPercent: Float = 49f,
-    val memoryUsedBytes: Long = 7_800_000_000L,
-    val memoryTotalBytes: Long = 16_000_000_000L,
-    val downloadBytesPerSecond: Long = 38_200_000L,
-    val uploadBytesPerSecond: Long = 5_100_000L,
-    val networkType: String = "WI-FI",
+    // Zero defaults: a missing JSON field must never render as plausible fake data.
+    val cpuPercent: Float = 0f,
+    val memoryPercent: Float = 0f,
+    val memoryUsedBytes: Long = 0L,
+    val memoryTotalBytes: Long = 0L,
+    val downloadBytesPerSecond: Long = 0L,
+    val uploadBytesPerSecond: Long = 0L,
+    val networkType: String = "UNKNOWN",
     val networkName: String = "",
-    val temperatureC: Float? = 34f,
-    val fanRpm: Int? = 1250,
+    val temperatureC: Float? = null,
+    val fanRpm: Int? = null,
     val fanPercent: Float? = null,
-    val chassisRpm: Int? = 1018,
-    val psuRpm: Int? = 1257,
-    val gpuRpm: Int? = 0,
-    val gpuPercent: Float? = 0f,
+    val chassisRpm: Int? = null,
+    val psuRpm: Int? = null,
+    val gpuRpm: Int? = null,
+    val gpuPercent: Float? = null,
     val timestampMs: Long = System.currentTimeMillis()
 ) {
     companion object {
-        val Demo = MonitorSnapshot()
-
-        // Demo values are only for development previews, never for a lost connection.
-        val Disconnected = MonitorSnapshot(
-            connected = false,
-            host = "MIRA-PC",
-            cpuPercent = 0f,
-            memoryPercent = 0f,
-            memoryUsedBytes = 0L,
-            memoryTotalBytes = 0L,
-            downloadBytesPerSecond = 0L,
-            uploadBytesPerSecond = 0L,
-            networkType = "UNKNOWN",
-            networkName = "",
-            temperatureC = null,
-            fanRpm = null,
-            fanPercent = null,
-            chassisRpm = null,
-            psuRpm = null,
-            gpuRpm = null,
-            gpuPercent = null
+        // Explicit fixture for layout previews only.
+        val Demo = MonitorSnapshot(
+            connected = true,
+            cpuPercent = 24f,
+            memoryPercent = 58f,
+            memoryUsedBytes = 10_000_000_000L,
+            memoryTotalBytes = 17_000_000_000L,
+            downloadBytesPerSecond = 38_200_000L,
+            uploadBytesPerSecond = 5_100_000L,
+            networkType = "ETHERNET",
+            temperatureC = 37f,
+            chassisRpm = 1018,
+            psuRpm = 1257,
+            gpuRpm = 0,
+            gpuPercent = 0f
         )
+
+        // A lost connection never shows demo values.
+        val Disconnected = MonitorSnapshot()
     }
 }
