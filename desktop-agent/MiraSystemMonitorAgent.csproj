@@ -11,6 +11,7 @@
     <RootNamespace>MiraSystemMonitorAgent</RootNamespace>
     <DebugType>none</DebugType>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

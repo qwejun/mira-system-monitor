@@ -29,3 +29,5 @@ keystore.properties
 *.jks
 *.keystore
 local.properties
+*.exe.old
+desktop-agent/dist*/MiraSystemMonitorAgent.exe
